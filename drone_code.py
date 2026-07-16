@@ -13,14 +13,12 @@ from sensor_msgs.msg import CompressedImage
 from geometry_msgs.msg import PoseArray, Pose, PoseStamped, Point
 from nav_msgs.msg import Odometry
 from ros2_aruco_interfaces.msg import ArucoMarkers
-# from rcl_interfaces.msg import ParameterDescriptor, ParameterType
-from std_msgs.msg import Bool, Float32, String, Int32, Int8MultiArray
+from std_msgs.msg import Bool, Float32, String, Int8MultiArray
 import subprocess
 import re
 
-
 # ============================================================
-# HELPER FUNCTIONS (MATH & GEOMETRY)
+# HELPER FUNCTIONS (MATH & GEOMETRY - RETAINED FOR LINE TRACKING)
 # ============================================================
 
 def line_angle(x1, y1, x2, y2):
@@ -36,17 +34,6 @@ def angle_difference(a1, a2):
     if diff > 180:
         diff = 360 - diff
     return diff
-
-
-def intersection(line1, line2):
-    x1, y1, x2, y2 = line1
-    x3, y3, x4, y4 = line2
-    denominator = ((x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4))
-    if abs(denominator) < 1e-6:
-        return None
-    px = (((x1 * y2 - y1 * x2) * (x3 - x4) - (x1 - x2) * (x3 * y4 - y3 * x4)) / denominator)
-    py = (((x1 * y2 - y1 * x2) * (y3 - y4) - (y1 - y2) * (x3 * y4 - y3 * x4)) / denominator)
-    return int(px), int(py)
 
 
 def nearest_point_on_line(px, py, line):
@@ -94,13 +81,30 @@ def merge_two_lines(line1, line2):
     ry2 = int(t_max * dy + p_mid * pdy)
     return (rx1, ry1, rx2, ry2)
 
+
 class CombinedPerceptionNode(Node):
 
     def __init__(self):
         super().__init__("combined_perception_node")
 
-        # ---------------- 1. ARUCO INITIALIZATION ---------------- #
+        # ---------------- 0. YOLO ONNX CLASSIFIER SETUP ---------------- #
+        # Adjust this path to match where your corner-classification ONNX model lives
+        self.onnx_model_path = os.path.expanduser("yolo_corner_classifier.onnx")
+        self.get_logger().info(f"Loading YOLO ONNX Model from: {self.onnx_model_path}")
+        try:
+            self.net = cv2.dnn.readNetFromONNX(self.onnx_model_path)
+            # Optimization backend choices for low latency
+            self.net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+            self.net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+        except Exception as e:
+            self.get_logger().error(f"Failed to load ONNX Model! Error: {e}")
 
+        # YOLO Configuration Parameters
+        self.yolo_input_width = 640
+        self.yolo_input_height = 640
+        self.corner_confidence_threshold = 0.85  # Adjusted Softmax score requirement
+
+        # ---------------- 1. ARUCO INITIALIZATION ---------------- #
         self.camera_info_path = os.path.expanduser("~/iroc_2026-scripts/zebronics_HD_new.yaml")
 
         self.declare_parameter("marker_size", 0.09)
@@ -108,7 +112,7 @@ class CombinedPerceptionNode(Node):
         self.declare_parameter("camera_frame", "")
         self.debug_mode = True
         self.show_gui = False
-        self.lock_wb_4600 = False  # Set to True to lock white balance at 4600K
+        self.lock_wb_4600 = False  
 
         self.mission_complete = False
 
@@ -148,10 +152,6 @@ class CombinedPerceptionNode(Node):
         self.fy = 1426
         self.focal_length_pixels = (self.fx + self.fy) / 2
 
-        self.corner_history_size = 4
-        self.corner_history = []
-        self.frames_without_corner = 0
-        self.max_frames_without_corner = 5
         self._latest_mask = None
 
         self.lower_yellow = np.array([16, 89, 162])
@@ -163,11 +163,11 @@ class CombinedPerceptionNode(Node):
         self.parallel_angle_threshold = 30
         self.parallel_dist_thresh_meters = 0.33
 
-        # Tape-edge pairing (two Canny edges belonging to the same strip)
+        # Tape-edge pairing parameters
         self.tape_width_meters = 0.10
         self.tape_edge_angle_threshold = 15
 
-        # Canny edge detection parameters
+        # Canny parameters
         self.canny_low = 50
         self.canny_high = 150
         self.roi_dilate_iterations = 2
@@ -186,16 +186,13 @@ class CombinedPerceptionNode(Node):
             self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
             self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
             self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
-
-            # Change this to match your ROS timer
             self.cap.set(cv2.CAP_PROP_FPS, 15)
 
             self.get_logger().info("Camera successfully opened in 1080p at 15 FPS")
             self.camera_index = camera_index
-            # Configure camera settings via v4l2-ctl
             self.configure_camera_controls(camera_index)
+            
         self._wb_dynamic_locked = False
-        # frame capturing and self.take_picture subscriber
         self.save_dir = os.path.expanduser("~/captured_frames")
         os.makedirs(self.save_dir, exist_ok=True)
 
@@ -203,7 +200,7 @@ class CombinedPerceptionNode(Node):
             Bool, '/take_picture', self.take_picture_cb, 10
         )
         self.picture_trigger_state = False
-        self._latest_frame = None  # cache the latest frame
+        self._latest_frame = None  
 
         # ArUco Publishers
         self.poses_pub = self.create_publisher(PoseArray, "aruco_poses", 10)
@@ -211,7 +208,7 @@ class CombinedPerceptionNode(Node):
         self.vel_pub = self.create_publisher(Odometry, 'aruco_vel', 10)
         self.aruco_detected_pub = self.create_publisher(Bool, '/aruco_detected', 10)
 
-        # Line Detection Publishers
+        # Line/Corner Detection Publishers
         self.boundary_pub = self.create_publisher(Bool, '/boundary_detected', 10)
         self.boundary_offset_pub = self.create_publisher(Point, '/boundary_offset', 10)
         self.front_back_offset_pub = self.create_publisher(Point, '/front_back_offset', 10)
@@ -223,24 +220,20 @@ class CombinedPerceptionNode(Node):
         self.line_detect_array_pub = self.create_publisher(Int8MultiArray, '/line_detect_array', 10)
         self.corner_detected_new_pub = self.create_publisher(Bool, '/corner_detected_new', 10)
 
-
-        # Shared Image Publisher
+        # Shared Image Publishers
         self.image_pub = self.create_publisher(CompressedImage, "aruco_debug_image/compressed", qos_profile_sensor_data)
         self.camera_feed_pub = self.create_publisher(CompressedImage, "camera/image_raw/compressed", qos_profile_sensor_data)
 
-        # Height Subscriber
-        self.height_sub = self.create_subscription(PoseStamped, '/reference_odom', self.height_callback,
-                                                   qos_profile_sensor_data)
+        # Height/Mission Subscribers
+        self.height_sub = self.create_subscription(PoseStamped, '/reference_odom', self.height_callback, qos_profile_sensor_data)
         self.mission_complete_sub = self.create_subscription(Bool, '/mission_complete', self.mission_complete_cb, 10)
 
-        # Create a timer to fetch frames at 20 Hz
         timer_period = 1.0 / 20.0
         self.timer = self.create_timer(timer_period, self.timer_callback)
 
     def mission_complete_cb(self, msg):
         self.mission_complete = msg.data
 
-    # ---------------- YAML LOADER ---------------- #
     def load_max_img(self, file_path):
         try:
             with open(file_path, "r") as file:
@@ -251,9 +244,7 @@ class CombinedPerceptionNode(Node):
             self.get_logger().error(f"Failed to load max_counter from {file_path}. Error: {e}")
 
     def update_max_counter(self):
-        data = {
-            "count": self.max_image_counter,
-        }
+        data = {"count": self.max_image_counter}
         try:
             with open(self.max_image_counter_path, "w") as file:
                 yaml.dump(data, file)
@@ -272,8 +263,6 @@ class CombinedPerceptionNode(Node):
             self.get_logger().error(f"Failed to load camera info from {file_path}. Error: {e}")
             self.intrinsic_mat = np.eye(3, dtype=np.float32)
             self.distortion = np.zeros(5, dtype=np.float32)
-
-    # ---------------- IMAGE COMPRESSION ---------------- #
 
     def publish_compressed_image(self, img, timestamp, frame_id):
         h, w = img.shape[:2]
@@ -307,9 +296,7 @@ class CombinedPerceptionNode(Node):
         device_path = f"/dev/video{camera_index}"
         self.get_logger().info(f"Configuring camera controls on {device_path}...")
         try:
-            # 1. Enable Auto Exposure (3 = Aperture Priority Mode / Auto)
             subprocess.run(["v4l2-ctl", "-d", device_path, "-c", "exposure_auto=3"], check=False)
-            # 2. Configure White Balance based on self.lock_wb_4600
             if getattr(self, "lock_wb_4600", False):
                 subprocess.run(["v4l2-ctl", "-d", device_path, "-c", "white_balance_temperature_auto=0"], check=False)
                 subprocess.run(["v4l2-ctl", "-d", device_path, "-c", "white_balance_temperature=4600"], check=False)
@@ -321,7 +308,6 @@ class CombinedPerceptionNode(Node):
             self.get_logger().warn(f"Failed to configure camera controls: {e}")
 
     def lock_wb_to_current_temperature(self):
-        """Read the current white balance temperature and lock it in the camera."""
         device_path = f"/dev/video{getattr(self, 'camera_index', 0)}"
         try:
             result = subprocess.run(
@@ -341,14 +327,11 @@ class CombinedPerceptionNode(Node):
         except Exception as e:
             self.get_logger().warn(f"[DYNAMIC WB LOCK] Failed to lock WB dynamically: {e}")
 
-    # ---------------- DRONE HEIGHT ---------------- #
-
     def height_callback(self, msg):
         self.drone_height_meters = msg.pose.position.z
         self.current_x = msg.pose.position.x
         self.current_y = msg.pose.position.y
         
-        # Extract orientation quaternion and compute euler angles (roll, pitch)
         q = msg.pose.orientation
         q_list = [q.x, q.y, q.z, q.w]
         try:
@@ -359,9 +342,7 @@ class CombinedPerceptionNode(Node):
 
         if self.drone_height_meters < 0.05:
             self.drone_height_meters = 0.05
-        # self.get_logger().info(f"x: {self.current_x}, y:{self.current_y}, z:{self.drone_height_meters}")
 
-    # TAKING THE PICTURE#
     def take_picture_cb(self, msg: Bool):
         current_signal = msg.data
         if current_signal and not self.picture_trigger_state:
@@ -376,14 +357,10 @@ class CombinedPerceptionNode(Node):
                     self.get_logger().info("Cannot take picture: No frame available.")
                     return
 
-                # timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
                 filename = os.path.join(self.save_dir, f"image_{self.max_image_counter}.jpg")
                 self.max_image_counter += 1
-
                 cv2.imwrite(filename, self._latest_frame)
 
-                # Write metadata sidecar file
-                self.get_logger().info(f"x: {self.current_x}, y:{self.current_y}, z:{self.drone_height_meters}")
                 meta = {
                     "position": {
                         "x": self.current_x,
@@ -395,17 +372,11 @@ class CombinedPerceptionNode(Node):
                 meta_path = filename.replace(".jpg", ".yaml")
                 with open(meta_path, "w") as f:
                     yaml.dump(meta, f)
-
                 self.get_logger().info(f"Saved frame → {filename}")
         elif not current_signal:
             self.picture_trigger_state = False
 
-
     def lines_are_similar(self, line1, line2, center_x, center_y, angle_threshold_deg=None, dist_threshold_meters=None):
-        # angle_threshold_deg / dist_threshold_meters let this same check be reused
-        # for two different jobs: (1) pairing the left/right edges of one tape strip
-        # (tight thresholds), and (2) bridging a gap between two pieces of the same
-        # edge (looser thresholds). Falls back to the old looser defaults if not given.
         if angle_threshold_deg is None:
             angle_threshold_deg = self.parallel_angle_threshold
         if dist_threshold_meters is None:
@@ -422,13 +393,10 @@ class CombinedPerceptionNode(Node):
         d2 = point_to_line_distance(center_x, center_y, line2)
 
         parallel_distance_threshold = dist_threshold_meters * self.focal_length_pixels / self.drone_height_meters
-
         dist = abs(d1 - d2)
         return dist <= parallel_distance_threshold
 
     def merge_lines_pass(self, raw_lines, center_x, center_y, angle_threshold_deg, dist_threshold_meters):
-        # Generic merge pass: raw_lines can be either (x1,y1,x2,y2,length) tuples
-        # (straight from Hough) or plain (x1,y1,x2,y2) tuples (output of a previous pass).
         sortable = []
         for l in raw_lines:
             if len(l) == 5:
@@ -454,55 +422,39 @@ class CombinedPerceptionNode(Node):
                 break
         return merged
 
-    def update_corner_history(self, corner):
-        self.corner_history.append(corner)
-        if len(self.corner_history) > self.corner_history_size:
-            self.corner_history.pop(0)
-
-    def get_stable_corner(self):
-        if len(self.corner_history) == 0:
-            return None
-        pts = np.array(self.corner_history, dtype=np.float32)
-        (x, y), radius = cv2.minEnclosingCircle(pts)
-        return (int(x), int(y)), int(radius)
-
-    def classify_corner(self, line1, line2, corner):
-        px, py = corner
-        angle1 = abs(line_angle(*line1))
-
-        if angle1 < 45:
-            horizontal, vertical = line1, line2
-        else:
-            horizontal, vertical = line2, line1
-
-        hx1, hy1, hx2, hy2 = horizontal
-        d1 = math.hypot(hx1 - px, hy1 - py)
-        d2 = math.hypot(hx2 - px, hy2 - py)
-
-        if d1 > d2:
-            hvx, hvy = hx1 - px, hy1 - py
-        else:
-            hvx, hvy = hx2 - px, hy2 - py
-
-        vx1, vy1, vx2, vy2 = vertical
-        d1 = math.hypot(vx1 - px, vy1 - py)
-        d2 = math.hypot(vx2 - px, vy2 - py)
-
-        if d1 > d2:
-            vvx, vvy = vx1 - px, vy1 - py
-        else:
-            vvx, vvy = vx2 - px, vy2 - py
-
-        cross = (hvx * vvy - hvy * vvx)
-        return "RIGHT" if cross < 0 else "LEFT"
-
-
     def process_line_detection(self, frame):
         height, width = frame.shape[:2]
         center_x = width // 2
         center_y = height // 2
 
-        # Dynamic Threshold calculation based on height
+        # ---------------- PART A: YOLO DEEP-LEARNING CORNER CLASSIFICATION ---------------- #
+        corner_detected = False
+        corner_type = "NONE"
+        
+        if hasattr(self, 'net') and self.net is not None:
+            try:
+                # Preprocess image into a square blob required by YOLO models
+                blob = cv2.dnn.blobFromImage(frame, 1.0 / 255.0, 
+                                             (self.yolo_input_width, self.yolo_input_height), 
+                                             swapRB=True, crop=False)
+                self.net.setInput(blob)
+                outputs = self.net.forward()
+                
+                # Assume Binary/Multi-class output shape [1, num_classes] or [1, 2] 
+                # Performing Softmax calculation on the output layer
+                outputs_exp = np.exp(outputs[0] - np.max(outputs[0]))
+                probabilities = outputs_exp / np.sum(outputs_exp)
+                
+                # Assuming Class 0 is "No Corner" and Class 1 is "Corner"
+                if len(probabilities) >= 2 and probabilities[1] > self.corner_confidence_threshold:
+                    corner_detected = True
+                    # Overlay corner prediction score onto the image frame
+                    cv2.putText(frame, f"YOLO CORNER: {probabilities[1]*100:.1f}%", 
+                                (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 3, cv2.LINE_AA)
+            except Exception as e:
+                self.get_logger().error(f"Error during ONNX model execution: {e}")
+
+        # ---------------- PART B: PATH FOLLOWING LINE SEGMENTATION ---------------- #
         min_line_length_pixels = (self.min_line_length_meters * self.focal_length_pixels) / self.drone_height_meters
 
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
@@ -511,22 +463,19 @@ class CombinedPerceptionNode(Node):
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
 
-        # External Contour Hole-Filling (Void Removal)
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         filled_mask = np.zeros_like(mask)
         for cnt in contours:
-            if cv2.contourArea(cnt) > 300:  # Remove small background noise blobs
-                cv2.drawContours(filled_mask, [cnt], -1, 255, -1)  # Fill the interior completely
+            if cv2.contourArea(cnt) > 300:  
+                cv2.drawContours(filled_mask, [cnt], -1, 255, -1)  
         mask = filled_mask
 
-        # Apply Gaussian Blur directly to the binary mask to create smooth transition gradients
         blurred_mask = cv2.GaussianBlur(mask, (7, 7), 0)
         self._latest_mask = blurred_mask.copy()
-
-        # Run Canny Edge Detection on the blurred mask
         edges = cv2.Canny(blurred_mask, self.canny_low, self.canny_high)
 
-        lines = cv2.HoughLinesP(edges, rho=1, theta=np.pi / 180, threshold=50, minLineLength=min_line_length_pixels, maxLineGap=20)
+        lines = cv2.HoughLinesP(edges, rho=1, theta=np.pi / 180, threshold=50, 
+                                minLineLength=min_line_length_pixels, maxLineGap=20)
 
         raw_lines = []
         if lines is not None:
@@ -536,11 +485,6 @@ class CombinedPerceptionNode(Node):
                 if length >= min_line_length_pixels:
                     raw_lines.append((x1, y1, x2, y2, length))
 
-        # Canny gives two edges per tape strip (left side + right side), not one
-        # centerline. Pass 1 pairs those two edges together with tight angle/distance
-        # thresholds (they must be near-parallel and only ~one tape-width apart).
-        # Pass 2 then bridges gaps between separate pieces of what is now one
-        # centerline per edge (looser thresholds, same as before).
         tape_paired = self.merge_lines_pass(raw_lines, center_x, center_y,
                                              angle_threshold_deg=self.tape_edge_angle_threshold,
                                              dist_threshold_meters=self.tape_width_meters)
@@ -550,14 +494,15 @@ class CombinedPerceptionNode(Node):
 
         line_detected = True if len(merged_lines) > 0 else False
 
-        # One-shot WB Lock: read and lock white balance on the first line detection
         if line_detected and not getattr(self, "lock_wb_4600", False) and not getattr(self, "_wb_dynamic_locked", False):
             self.lock_wb_to_current_temperature()
             self._wb_dynamic_locked = True
+
         min_distance_pixels_parallel = 999999
         min_distance_pixels_perpendicular = 999999
         closest_line_parallel = None
-        closest_line_perpendicular = None        # VISUALIZATION: Overlay the thinned centerline skeleton in Green on the frame
+        closest_line_perpendicular = None        
+        
         frame[edges > 0] = [0, 255, 0]
 
         front_detected = False
@@ -567,8 +512,7 @@ class CombinedPerceptionNode(Node):
 
         for line in merged_lines:
             x1, y1, x2, y2 = line
-            # VISUALIZATION: Draw the detected boundary lines on the frame
-            cv2.line(frame, (x1, y1), (x2, y2), (255, 255, 0), 3)  # Cyan line
+            cv2.line(frame, (x1, y1), (x2, y2), (255, 255, 0), 3)  
 
             dist_pixels = point_to_line_distance(center_x, center_y, line)
             mid_x = (x1 + x2) / 2.0
@@ -591,47 +535,8 @@ class CombinedPerceptionNode(Node):
                 else:
                     right_detected = True
 
-        corner_detected = False
-        corner_type = "NONE"
-
-        if closest_line_parallel is not None and closest_line_perpendicular is not None:
-            pt = intersection(closest_line_parallel, closest_line_perpendicular)
-            if pt is not None:
-                px, py = pt
-                if 0 <= px < width and 0 <= py < height:
-                    self.frames_without_corner = 0
-                    self.update_corner_history((px, py))
-                    stable_result = self.get_stable_corner()
-
-                    if stable_result is not None:
-                        (sx, sy), radius = stable_result
-                        corner_detected = True
-                        corner_type = self.classify_corner(closest_line_parallel, closest_line_perpendicular, (sx, sy))
-
-                        # VISUALIZATION: Draw the stable corner point and label
-                        cv2.circle(frame, (sx, sy), radius + 5, (255, 0, 255), 3)
-                        cv2.putText(frame, "CORNER", (sx + 15, sy - 15), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 0, 255), 2, cv2.LINE_AA)
-
+        # corner_detected_new matches standard logical intersection layout flags
         corner_detected_new = corner_detected or ((front_detected or back_detected) and (left_detected or right_detected))
-
-        if corner_detected_new and not corner_detected:
-            if closest_line_parallel is not None and closest_line_perpendicular is not None:
-                pt = intersection(closest_line_parallel, closest_line_perpendicular)
-                if pt is not None:
-                    px, py = pt
-                    if 0 <= px < width and 0 <= py < height:
-                        cv2.circle(frame, (px, py), 15, (0, 255, 255), 2)
-                        cv2.putText(frame, "L-CORNER (LOGIC)", (px + 15, py + 15), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
-
-        if not corner_detected:
-            # No corner this frame. Since the drone keeps moving, a corner point
-            # found several frames ago is no longer where the corner actually is
-            # in the current image. If we've gone too many frames without a fresh
-            # detection, drop the stale history instead of letting it blend with
-            # (and drag around) the next real detection.
-            self.frames_without_corner += 1
-            if self.frames_without_corner > self.max_frames_without_corner:
-                self.corner_history = []
 
         parallel_distance_meters = 0.0
         perpendicular_distance_meters = 0.0
@@ -641,7 +546,7 @@ class CombinedPerceptionNode(Node):
         if closest_line_perpendicular is not None:
             perpendicular_distance_meters = min_distance_pixels_perpendicular * self.drone_height_meters / self.focal_length_pixels
 
-        # Calculate vector to front/back line (closest_line_parallel)
+        # Calculate vector offsets to retain path alignment centering
         parallel_offset = (0.0, 0.0)
         parallel_angle = 0.0
         if closest_line_parallel is not None:
@@ -654,7 +559,6 @@ class CombinedPerceptionNode(Node):
             x1, y1, x2, y2 = closest_line_parallel
             parallel_angle = math.atan2(y2 - y1, x2 - x1)
 
-        # Calculate vector to side line (closest_line_perpendicular)
         perpend_offset = (0.0, 0.0)
         perpend_angle = 0.0
         if closest_line_perpendicular is not None:
@@ -668,7 +572,6 @@ class CombinedPerceptionNode(Node):
             perpend_angle = math.atan2(y2 - y1, x2 - x1)
 
         return line_detected, parallel_distance_meters, perpendicular_distance_meters, corner_detected, corner_type, parallel_offset, parallel_angle, perpend_offset, perpend_angle, (front_detected, right_detected, back_detected, left_detected), corner_detected_new
-
 
     def process_aruco_detection(self, cv_image, current_time, frame_id):
         gray_image = cv2.cvtColor(cv_image, cv2.COLOR_BGR2GRAY)
@@ -725,9 +628,8 @@ class CombinedPerceptionNode(Node):
             
             raw_z_optical = float(tvec[2][0])
             if raw_z_optical > 0.05 and self.drone_height_meters > 0.05:
-                # Compute tilt-compensated optical depth
                 cos_tilt = math.cos(self.roll_rad) * math.cos(self.pitch_rad)
-                cos_tilt = max(0.1, cos_tilt)  # Avoid division by zero
+                cos_tilt = max(0.1, cos_tilt)  
                 z_target = self.drone_height_meters / cos_tilt
                 
                 scale_factor = z_target / raw_z_optical
@@ -749,13 +651,11 @@ class CombinedPerceptionNode(Node):
             pose.position.y = float(np.median([p[1] for p in history]))
             pose.position.z = float(np.median([p[2] for p in history]))
 
-            # Euler angles in degrees stored in orientation fields (x: roll, y: pitch, z: yaw)
             pose.orientation.x = float(roll)
             pose.orientation.y = float(pitch)
             pose.orientation.z = float(yaw)
             pose.orientation.w = 1.0
 
-            # ArUco Text Background
             cv2.rectangle(cv_image, (10, 10), (280, 190), (0, 0, 0), -1)
             cv2.rectangle(cv_image, (10, 10), (280, 190), (0, 255, 255), 2)
 
@@ -808,8 +708,6 @@ class CombinedPerceptionNode(Node):
         isdetected.data = True
         self.aruco_detected_pub.publish(isdetected)
 
-    # ---------------- MAIN TIMER LOOP ---------------- #
-
     def timer_callback(self):
         ret, cv_image = self.cap.read()
         if not ret:
@@ -820,7 +718,6 @@ class CombinedPerceptionNode(Node):
         current_time = self.get_clock().now().to_msg()
         frame_id = self.camera_frame if self.camera_frame != "" else "camera_link"
 
-        # Publish the clean raw camera feed
         if self.debug_mode:
             self.publish_raw_camera_feed(cv_image, current_time, frame_id)
 
@@ -836,11 +733,8 @@ class CombinedPerceptionNode(Node):
         corner_detected_new_msg = Bool()
         
         if not self.mission_complete:
-
-            # 1. Process Boundary/Lines (Modifies cv_image by drawing lines)
             detected, dist1, dist2, c_detected, corner_type, par_offset, par_angle, perp_offset, perp_angle, line_flags, c_detected_new = self.process_line_detection(cv_image)
 
-            # Update Values
             detected_msg.data = detected
             d1_msg.data = float(dist1)
             d2_msg.data = float(dist2)
@@ -880,7 +774,6 @@ class CombinedPerceptionNode(Node):
             self.aruco_detected_pub.publish(not_detected)
 
         else:
-            # 2. Process ArUco (Modifies the SAME cv_image by drawing markers)
             self.process_aruco_detection(cv_image, current_time, frame_id)
             detected_msg.data = False
             d1_msg.data = float(0)
@@ -910,7 +803,6 @@ class CombinedPerceptionNode(Node):
         self.line_detect_array_pub.publish(line_detect_array_msg)
         self.corner_detected_new_pub.publish(corner_detected_new_msg)
 
-        # 3. Publish the combined, drawn image
         debug_img = cv_image
         if not self.mission_complete and self._latest_mask is not None:
             mask_bgr = cv2.cvtColor(self._latest_mask, cv2.COLOR_GRAY2BGR)
@@ -919,7 +811,6 @@ class CombinedPerceptionNode(Node):
         if self.debug_mode:
             self.publish_compressed_image(debug_img, current_time, frame_id)
 
-        # Show GUI window if local display is enabled
         if self.show_gui:
             cv2.imshow("Debug Frame", debug_img)
             cv2.waitKey(1)
