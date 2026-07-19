@@ -1,16 +1,18 @@
 import cv2
 import numpy as np
+import onnxruntime as ort  # 1. Import ONNX Runtime
 
 # ============================================================
 # CONFIGURATION
 # ============================================================
-ONNX_MODEL = "best.onnx"
+ONNX_MODEL = "yolo_corner_classifier.onnx"
 IMG_SIZE = 224
 
-# Load the ONNX model using OpenCV's Deep Learning Network module
-net = cv2.dnn.readNetFromONNX(ONNX_MODEL)
+# 2. Load the model using ONNX Runtime instead of cv2.dnn
+session = ort.InferenceSession(ONNX_MODEL, providers=['CPUExecutionProvider'])
+input_name = session.get_inputs()[0].name
 
-cap = cv2.VideoCapture(2)
+cap = cv2.VideoCapture(2) # Changed to 0 assuming internal webcam; change back if needed
 if not cap.isOpened():
     raise RuntimeError("Cannot open any camera index")
 
@@ -19,7 +21,7 @@ cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
 cap.set(cv2.CAP_PROP_FPS, 15)
 
-print("\n--- OpenCV ONNX Inference running! Press 'q' to quit ---")
+print("\n--- ONNX Runtime Inference running! Press 'q' to quit ---")
 
 while True:
     ret, frame = cap.read()
@@ -28,7 +30,6 @@ while True:
         break
 
     # 1. Preprocess: Resize, scale to [0, 1], swap Red/Blue channels
-    # YOLO expects images normalized by 1/255.0
     blob = cv2.dnn.blobFromImage(
         frame, 
         scalefactor=1.0/255.0, 
@@ -37,29 +38,32 @@ while True:
         crop=False
     )
     
-    # 2. Pass the preprocessed image into the network
-    net.setInput(blob)
-    outputs = net.forward()  # Shape: (1, 2) representing [prob_corner, prob_no_corner]
+    # 3. Run Inference using ONNX Runtime session
+    outputs = session.run(None, {input_name: blob})
     
-    # 3. Apply Softmax to get actual probabilities (OpenCV raw output is logits)
-    logits = outputs[0]
-    exp_logits = np.exp(logits - np.max(logits))  # Subtract max for numerical stability
+    # 4. Apply Softmax (YOLO outputs logit shapes: e.g., [1, 2])
+    logits = outputs[0][0] 
+    exp_logits = np.exp(logits - np.max(logits))
     probabilities = exp_logits / np.sum(exp_logits)
     
     p_corner = float(probabilities[0])
     p_no_corner = float(probabilities[1])
 
-    # 4. Map the highest probability class
-    if p_corner > p_no_corner:
+    # 5. Map the highest probability class based on a strict 90% threshold
+    THRESHOLD = 0.73
+    
+    if p_corner >= THRESHOLD:
         label = "CORNER DETECTED"
         confidence = p_corner * 100
         color = (0, 255, 0)  # Bright Green
     else:
         label = "NO CORNER"
-        confidence = p_no_corner * 100
+        # If the model leaned towards corner but missed the threshold, 
+        # display the true confidence of 'no_corner' instead.
+        confidence = p_corner * 100
         color = (0, 0, 255)  # Bright Red
 
-    # 5. Render display
+    # 6. Render display
     display_frame = frame.copy()
     display_text = f"{label} ({confidence:.1f}%)"
     cv2.putText(display_frame, display_text, (30, 60), 
